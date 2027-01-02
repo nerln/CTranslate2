@@ -311,10 +311,25 @@ class OpDeviceTest : public ::testing::TestWithParam<Device> {
   }
 };
 
+#ifdef CT2_WITH_CUDA
+TEST(OpTest, MoeIntegerExpertsReportUnsupportedDevice) {
+  SKIP_IF_NO_DEVICE(Device::CUDA);
+  StorageView weight({4, 4}, int8_t(1), Device::CUDA);
+  StorageView scale({4}, 1.f, Device::CUDA);
+  ops::MoeExperts::Expert expert;
+  expert.weights.fill(&weight);
+  expert.quantization.scales.fill(&scale);
+  try {
+    expert.validate(DataType::FLOAT32, 4);
+    FAIL() << "Expected integer MoE weights to be rejected";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_STREQ(error.what(), "CUDA decoder MoE requires FP32, FP16, or BF16 expert weights");
+  }
+}
+#endif
+
 TEST_P(OpDeviceTest, MoeExpertsReuseFloatingExpertAndSharedAggregation) {
   const auto device = GetParam();
-  if (device == Device::CUDA)
-    GTEST_SKIP() << "MoE experts currently support CPU and MPS";
   StorageView gate({4, 3}, .07f, device), up({4, 3}, .11f, device),
     down({3, 4}, .13f, device), input({5, 3}, .2f, device);
   ops::MoeExperts::Expert expert;
@@ -337,8 +352,6 @@ TEST_P(OpDeviceTest, MoeExpertsReuseFloatingExpertAndSharedAggregation) {
 
 TEST_P(OpDeviceTest, MoeExpertsRejectInvalidMetadataShapesAndAliasing) {
   const auto device = GetParam();
-  if (device == Device::CUDA)
-    GTEST_SKIP() << "MoE experts currently support CPU and MPS";
   StorageView gate({4, 3}, .07f, device), up({4, 3}, .11f, device),
     down({3, 4}, .13f, device), input({5, 3}, .2f, device);
   ops::MoeExperts::Expert expert;
@@ -368,6 +381,83 @@ class OpDeviceFPTest : public ::testing::TestWithParam<FloatType> {
   }
 };
 
+static void check_moe_routed_experts(const FloatType& param, dim_t hidden, dim_t width) {
+  const auto device = param.device;
+  const auto dtype = param.dtype;
+  if ((dtype == DataType::FLOAT16 && !mayiuse_float16(device))
+      || (dtype == DataType::BFLOAT16 && !mayiuse_bfloat16(device)))
+    GTEST_SKIP();
+
+  constexpr dim_t count = 5, topk = 2;
+  const auto matrix = [](dim_t rows, dim_t cols, dim_t seed) {
+    StorageView storage({rows, cols});
+    for (dim_t i = 0; i < storage.size(); ++i)
+      storage.data<float>()[i] = float((i * 31 + seed * 17) % 47 - 23) / 128.f;
+    return storage;
+  };
+  std::vector<std::array<StorageView, 3>> host(count), matrices(count);
+  std::vector<ops::MoeExperts::Expert> experts(count);
+  for (dim_t e = 0; e < count; ++e) {
+    for (dim_t p = 0; p < 3; ++p) {
+      const bool down = p == 2;
+      host[e][p] = matrix(down ? hidden : width, down ? width : hidden, 3 * e + p).to(dtype);
+      matrices[e][p] = host[e][p].to(device);
+      experts[e].weights[p] = &matrices[e][p];
+    }
+  }
+  const ops::MoeExperts operation(std::move(experts));
+  const auto router = matrix(count, hidden, 31);
+  const auto device_router = router.to(device);
+  for (dim_t rows : {1, 8, 9, 41}) {
+    SCOPED_TRACE(rows);
+    const auto input = matrix(rows, hidden, 19).to(dtype);
+    const auto device_input = input.to(device);
+    const auto values = input.to_float32();
+    StorageView expected_logits({rows, count}, 0.f), logits(DataType::FLOAT32, device);
+    for (dim_t r = 0; r < rows; ++r)
+      for (dim_t e = 0; e < count; ++e)
+        for (dim_t d = 0; d < hidden; ++d)
+          expected_logits.data<float>()[r * count + e] +=
+            values.data<float>()[r * hidden + d] * router.data<float>()[e * hidden + d];
+    ops::MoeRouter()(device_input, device_router, logits);
+    expect_storage_eq(logits, expected_logits, 1e-5f);
+
+    StorageView ids({rows, topk}, DataType::INT32);
+    StorageView weights({rows, topk});
+    for (dim_t r = 0; r < rows; ++r) {
+      // Experts 1 and 3 stay empty.
+      ids.data<int32_t>()[r * topk] = 0;
+      ids.data<int32_t>()[r * topk + 1] = r % 2 == 0 ? 4 : 2;
+      weights.data<float>()[r * topk] = .3f;
+      weights.data<float>()[r * topk + 1] = .6f;
+    }
+    const auto check_routes = [&] {
+      const auto expected = reference_moe_experts(input, ids, weights, host);
+      StorageView actual(dtype, device);
+      operation(device_input, ids.to(device), weights.to(device), actual);
+      const float error = dtype == DataType::FLOAT32 ? param.error
+        : dtype == DataType::FLOAT16 ? 1e-4f : 8e-4f;
+      expect_storage_eq(actual.to_float32(), expected, error);
+    };
+    check_routes();
+    // Metal requires valid IDs. CPU and CUDA must ignore invalid routes before Gather.
+    if (device != Device::MPS && rows > 5) {
+      SCOPED_TRACE("invalid route");
+      ids.data<int32_t>()[5 * topk + 1] = -1;
+      check_routes();
+    }
+  }
+}
+
+TEST_P(OpDeviceFPTest, MoeRoutedExpertsMatchReferenceForDecodeAndPrefill) {
+  check_moe_routed_experts(GetParam(), 35, 37);
+}
+
+TEST_P(OpDeviceFPTest, MoeRoutedExpertsAlignedFp16) {
+  if (GetParam().dtype != DataType::FLOAT16)
+    GTEST_SKIP();
+  check_moe_routed_experts(GetParam(), 40, 48);
+}
 
 TEST_P(OpDeviceFPTest, MedianFilter) {
   Device device = GetParam().device;
@@ -459,6 +549,277 @@ TEST_P(OpDeviceTest, Sub) {
   StorageView c(a.device());
   ops::Sub()(a, b, c);
   expect_storage_eq(c, expected);
+}
+
+static void expect_binary_broadcast(const ops::BinaryOp& op,
+                                    const StorageView& small, const StorageView& full,
+                                    const StorageView& small_first, const StorageView& full_first) {
+  StorageView output(full.dtype(), full.device());
+  op(small, full, output);
+  expect_storage_eq(output, small_first);
+  op(full, small, output);
+  expect_storage_eq(output, full_first);
+
+  StorageView inplace(full);
+  op(small, inplace, inplace);
+  expect_storage_eq(inplace, small_first);
+  inplace = full;
+  op(inplace, small, inplace);
+  expect_storage_eq(inplace, full_first);
+
+  inplace = small;
+  op(inplace, full, inplace);
+  expect_storage_eq(inplace, small_first);
+  inplace = small;
+  op(full, inplace, inplace);
+  expect_storage_eq(inplace, full_first);
+}
+
+TEST_P(OpDeviceFPTest, BinaryBroadcast) {
+  const auto device = GetParam().device;
+  const auto dtype = GetParam().dtype;
+  const auto full = StorageView({2, 3}, std::vector<float>{1, 2, 3, 4, 5, 6}, device).to(dtype);
+  const auto batch = StorageView({1, 3}, std::vector<float>{10, 20, 30}, device).to(dtype);
+  const auto depth = StorageView({2, 1}, std::vector<float>{10, 20}, device).to(dtype);
+  const auto expected = [&](std::vector<float> values) {
+    return StorageView(full.shape(), values, device).to(dtype);
+  };
+
+  const auto add_batch = expected({11, 22, 33, 14, 25, 36});
+  const auto mul_batch = expected({10, 40, 90, 40, 100, 180});
+  const auto sub_batch = expected({9, 18, 27, 6, 15, 24});
+  const auto reverse_sub_batch = expected({-9, -18, -27, -6, -15, -24});
+  expect_binary_broadcast(ops::Add(), batch, full, add_batch, add_batch);
+  expect_binary_broadcast(ops::Mul(), batch, full, mul_batch, mul_batch);
+  expect_binary_broadcast(ops::Sub(), batch, full, sub_batch, reverse_sub_batch);
+
+  const auto add_depth = expected({11, 12, 13, 24, 25, 26});
+  const auto mul_depth = expected({10, 20, 30, 80, 100, 120});
+  const auto sub_depth = expected({9, 8, 7, 16, 15, 14});
+  const auto reverse_sub_depth = expected({-9, -8, -7, -16, -15, -14});
+  expect_binary_broadcast(ops::Add(), depth, full, add_depth, add_depth);
+  expect_binary_broadcast(ops::Mul(), depth, full, mul_depth, mul_depth);
+  expect_binary_broadcast(ops::Sub(), depth, full, sub_depth, reverse_sub_depth);
+}
+
+static void test_fractional_broadcast(Device device, DataType dtype) {
+  const auto full_cpu = StorageView({2, 3}, std::vector<float>{-1.173f, 0.37f, -0.121f,
+                                                              2.713f, -0.811f, 0.619f}).to(dtype);
+  const auto full = full_cpu.to(device);
+  const auto full_values = full_cpu.to_float32().to_vector<float>();
+
+  const auto verify = [&](const Shape& shape, const std::vector<float>& values,
+                          const std::vector<size_t>& indices) {
+    const auto small_cpu = StorageView(shape, values).to(dtype);
+    const auto small = small_cpu.to(device);
+    const auto small_values = small_cpu.to_float32().to_vector<float>();
+    std::vector<float> sum, product, difference, reverse_difference;
+    for (size_t i = 0; i < full_values.size(); ++i) {
+      const float a = small_values[indices[i]];
+      const float b = full_values[i];
+      sum.push_back(a + b);
+      product.push_back(a * b);
+      difference.push_back(a - b);
+      reverse_difference.push_back(b - a);
+    }
+    const auto expected = [&](const std::vector<float>& result) {
+      return StorageView(full.shape(), result).to(dtype).to(device);
+    };
+    expect_binary_broadcast(ops::Add(), small, full, expected(sum), expected(sum));
+    expect_binary_broadcast(ops::Mul(), small, full, expected(product), expected(product));
+    expect_binary_broadcast(ops::Sub(), small, full, expected(difference), expected(reverse_difference));
+  };
+
+  // Compute the reference from the already rounded input values so FP16 and
+  // BF16 results are checked against the actual operands, not FP32 originals.
+  verify({3}, {0.183f, -0.347f, 1.419f}, {0, 1, 2, 0, 1, 2});
+  verify({2, 1}, {-0.229f, 0.913f}, {0, 0, 0, 1, 1, 1});
+  verify({1}, {-0.317f}, {0, 0, 0, 0, 0, 0});
+  verify({1, 1}, {-0.317f}, {0, 0, 0, 0, 0, 0});
+}
+
+TEST_P(OpDeviceFPTest, BinaryBroadcastFractional) {
+  test_fractional_broadcast(GetParam().device, GetParam().dtype);
+}
+
+TEST(OpTest, BinaryBroadcastCPUHalf) {
+  test_fractional_broadcast(Device::CPU, DataType::FLOAT16);
+  test_fractional_broadcast(Device::CPU, DataType::BFLOAT16);
+}
+
+TEST_P(OpDeviceTest, BinaryBroadcastLeadingSingleton) {
+  const auto device = GetParam();
+  const StorageView small({3}, std::vector<float>{2, 3, 4}, device);
+  const StorageView full({1, 3}, std::vector<float>{5, 7, 9}, device);
+  const StorageView sum(full.shape(), std::vector<float>{7, 10, 13}, device);
+  const StorageView product(full.shape(), std::vector<float>{10, 21, 36}, device);
+  const StorageView difference(full.shape(), std::vector<float>{-3, -4, -5}, device);
+  const StorageView reverse_difference(full.shape(), std::vector<float>{3, 4, 5}, device);
+  expect_binary_broadcast(ops::Add(), small, full, sum, sum);
+  expect_binary_broadcast(ops::Mul(), small, full, product, product);
+  expect_binary_broadcast(ops::Sub(), small, full, difference, reverse_difference);
+}
+
+TEST(OpTest, BinaryBroadcastDepthSubVectorTail) {
+  const Shape shape{2, 257};
+  const std::vector<float> row_values{-4, 7};
+  std::vector<float> full_values, differences, reverse_differences;
+  for (const float row_value : row_values) {
+    for (dim_t col = 0; col < shape.back(); ++col) {
+      const float value = col * 0.5f;
+      full_values.push_back(value);
+      differences.push_back(row_value - value);
+      reverse_differences.push_back(value - row_value);
+    }
+  }
+  expect_binary_broadcast(ops::Sub(), StorageView({2, 1}, row_values),
+                          StorageView(shape, full_values), StorageView(shape, differences),
+                          StorageView(shape, reverse_differences));
+}
+
+TEST_P(OpDeviceTest, BinaryBroadcastSingletonVector) {
+  const auto device = GetParam();
+  const StorageView full({257}, 0.75f, device);
+  const StorageView single({1}, -0.5f, device);
+  const StorageView sum(full.shape(), 0.25f, device);
+  const StorageView product(full.shape(), -0.375f, device);
+  const StorageView difference(full.shape(), -1.25f, device);
+  const StorageView reverse_difference(full.shape(), 1.25f, device);
+  expect_binary_broadcast(ops::Add(), single, full, sum, sum);
+  expect_binary_broadcast(ops::Mul(), single, full, product, product);
+  expect_binary_broadcast(ops::Sub(), single, full, difference, reverse_difference);
+}
+
+TEST_P(OpDeviceTest, BinaryBroadcastStorageViews) {
+  const auto device = GetParam();
+  StorageView full({2, 3}, std::vector<float>{1, 2, 3, 4, 5, 6}, device);
+  // The broadcast operand is a view into the output allocation.
+  StorageView first_row({3}, full.data<float>(), device);
+  ops::Add()(first_row, full, full);
+  expect_storage_eq(full, StorageView({2, 3}, std::vector<float>{2, 4, 6, 5, 7, 9}, device));
+
+  StorageView flat({6}, std::vector<float>{1, 1, 1, 1, 1, 1}, device);
+  ops::Sub()(full, flat, full);
+  expect_storage_eq(full, StorageView({2, 3}, std::vector<float>{1, 3, 5, 4, 6, 8}, device));
+
+  StorageView scalar(2.f);
+  ops::Sub()(full, scalar, full);
+  expect_storage_eq(full, StorageView({2, 3}, std::vector<float>{-1, 1, 3, 2, 4, 6}, device));
+
+  StorageView backing({7}, std::vector<float>{1, 2, 3, 4, 5, 6, 7}, device);
+  StorageView source({2, 3}, backing.data<float>(), device);
+  StorageView shifted({2, 3}, backing.data<float>() + 1, device);
+  const StorageView bias({3}, std::vector<float>{10, 20, 30}, device);
+  ops::Sub()(source, bias, shifted);
+  expect_storage_eq(backing, StorageView({7}, std::vector<float>{1, -9, -18, -27, -6, -15, -24}, device));
+}
+
+TEST_P(OpDeviceTest, BinaryBroadcastRankThree) {
+  const auto device = GetParam();
+  const StorageView full({2, 2, 3}, std::vector<float>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, device);
+  const StorageView batch({1, 2, 3}, std::vector<float>{10, 20, 30, 40, 50, 60}, device);
+  const StorageView depth({2, 2, 1}, std::vector<float>{10, 20, 30, 40}, device);
+  const StorageView suffix({3}, std::vector<float>{10, 20, 30}, device);
+  StorageView output(DataType::FLOAT32, device);
+  ops::Add()(batch, full, output);
+  expect_storage_eq(output, StorageView(full.shape(),
+                                       std::vector<float>{11, 22, 33, 44, 55, 66, 17, 28, 39, 50, 61, 72}, device));
+  ops::Sub()(full, depth, output);
+  expect_storage_eq(output, StorageView(full.shape(),
+                                       std::vector<float>{-9, -8, -7, -16, -15, -14, -23, -22, -21, -30, -29, -28}, device));
+  ops::Mul()(full, suffix, output);
+  expect_storage_eq(output, StorageView(full.shape(),
+                                       std::vector<float>{10, 40, 90, 40, 100, 180, 70, 160, 270, 100, 220, 360}, device));
+}
+
+TEST_P(OpDeviceTest, BinaryBroadcastIntegers) {
+  const auto device = GetParam();
+  const StorageView full({2, 3}, std::vector<int32_t>{1, 2, 3, 4, 5, 6}, device);
+  const StorageView batch({3}, std::vector<int32_t>{10, 20, 30}, device);
+  const StorageView depth({2, 1}, std::vector<int32_t>{10, 20}, device);
+  StorageView output(DataType::INT32, device);
+  ops::Add()(full, batch, output);
+  expect_storage_eq(output, StorageView({2, 3}, std::vector<int32_t>{11, 22, 33, 14, 25, 36}, device));
+  ops::Mul()(full, depth, output);
+  expect_storage_eq(output, StorageView({2, 3}, std::vector<int32_t>{10, 20, 30, 80, 100, 120}, device));
+  ops::Sub()(full, batch, output);
+  expect_storage_eq(output, StorageView({2, 3}, std::vector<int32_t>{-9, -18, -27, -6, -15, -24}, device));
+  ops::Sub()(depth, full, output);
+  expect_storage_eq(output, StorageView({2, 3}, std::vector<int32_t>{9, 8, 7, 16, 15, 14}, device));
+}
+
+template <typename T>
+static void test_narrow_integer_broadcast(Device device) {
+  const StorageView full({2, 3}, std::vector<T>{-3, 2, -1, 4, -5, 6}, device);
+  const StorageView batch({3}, std::vector<T>{-2, 3, -1}, device);
+  const StorageView depth({2, 1}, std::vector<T>{-2, 3}, device);
+  const StorageView singleton({1}, std::vector<T>{-2}, device);
+  const auto expected = [&](std::vector<T> values) { return StorageView(full.shape(), values, device); };
+
+  expect_binary_broadcast(ops::Add(), batch, full, expected({-5, 5, -2, 2, -2, 5}),
+                          expected({-5, 5, -2, 2, -2, 5}));
+  expect_binary_broadcast(ops::Mul(), batch, full, expected({6, 6, 1, -8, -15, -6}),
+                          expected({6, 6, 1, -8, -15, -6}));
+  expect_binary_broadcast(ops::Sub(), batch, full, expected({1, 1, 0, -6, 8, -7}),
+                          expected({-1, -1, 0, 6, -8, 7}));
+  expect_binary_broadcast(ops::Add(), depth, full, expected({-5, 0, -3, 7, -2, 9}),
+                          expected({-5, 0, -3, 7, -2, 9}));
+  expect_binary_broadcast(ops::Mul(), depth, full, expected({6, -4, 2, 12, -15, 18}),
+                          expected({6, -4, 2, 12, -15, 18}));
+  expect_binary_broadcast(ops::Sub(), depth, full, expected({1, -4, -1, -1, 8, -3}),
+                          expected({-1, 4, 1, 1, -8, 3}));
+  expect_binary_broadcast(ops::Add(), singleton, full, expected({-5, 0, -3, 2, -7, 4}),
+                          expected({-5, 0, -3, 2, -7, 4}));
+  expect_binary_broadcast(ops::Mul(), singleton, full, expected({6, -4, 2, -8, 10, -12}),
+                          expected({6, -4, 2, -8, 10, -12}));
+}
+
+template <typename T>
+static void test_minimum_integer_subtraction(Device device) {
+  const T minimum = std::numeric_limits<T>::min();
+  const StorageView single({1, 1}, std::vector<T>{minimum}, device);
+  const StorageView full({2, 2}, std::vector<T>{minimum, T(minimum + 1), T(minimum + 2), T(minimum + 3)}, device);
+  expect_binary_broadcast(ops::Sub(), single, full,
+                          StorageView({2, 2}, std::vector<T>{0, -1, -2, -3}, device),
+                          StorageView({2, 2}, std::vector<T>{0, 1, 2, 3}, device));
+}
+
+TEST_P(OpDeviceTest, BinaryBroadcastNarrowIntegers) {
+  const auto device = GetParam();
+  test_narrow_integer_broadcast<int8_t>(device);
+  test_narrow_integer_broadcast<int16_t>(device);
+  test_minimum_integer_subtraction<int8_t>(device);
+  test_minimum_integer_subtraction<int16_t>(device);
+  test_minimum_integer_subtraction<int32_t>(device);
+}
+
+TEST_P(OpDeviceTest, BinaryBroadcastEmptyAndIncompatible) {
+  const auto device = GetParam();
+  const StorageView empty_batch({0, 3}, DataType::FLOAT32, device);
+  const StorageView batch({1, 3}, 1.f, device);
+  const StorageView empty_depth({2, 0}, DataType::FLOAT32, device);
+  const StorageView depth({2, 1}, 1.f, device);
+  const StorageView empty_rows_small({0, 1}, DataType::FLOAT32, device);
+  const StorageView full({2, 3}, 1.f, device);
+  const StorageView invalid({2, 2}, 1.f, device);
+  const StorageView middle({2, 1, 3}, 1.f, device);
+  const StorageView volume({2, 2, 3}, 1.f, device);
+  const ops::Add add;
+  const ops::Mul mul;
+  const ops::Sub sub;
+  for (const ops::BinaryOp* op : {static_cast<const ops::BinaryOp*>(&add),
+                                  static_cast<const ops::BinaryOp*>(&mul),
+                                  static_cast<const ops::BinaryOp*>(&sub)}) {
+    StorageView output(DataType::FLOAT32, device);
+    (*op)(batch, empty_batch, output);
+    EXPECT_EQ(output.shape(), empty_batch.shape());
+    (*op)(empty_depth, depth, output);
+    EXPECT_EQ(output.shape(), empty_depth.shape());
+    (*op)(empty_rows_small, empty_batch, output);
+    EXPECT_EQ(output.shape(), empty_batch.shape());
+    EXPECT_THROW((*op)(full, invalid, output), std::invalid_argument);
+    EXPECT_THROW((*op)(middle, volume, output), std::invalid_argument);
+  }
 }
 
 TEST_P(OpDeviceTest, TileFirstDim) {
@@ -4177,6 +4538,23 @@ TEST_P(OpDeviceTest, MoeTopKParallelRoutingMatchesCpuAcrossWidthsAndTies) {
       expect_storage_eq(weights, expected_weights, 1e-7f);
     }
   }
+}
+
+TEST_P(OpDeviceTest, MoeTopKFullSoftmaxMatchesCpu) {
+  const auto device = GetParam();
+  const StorageView logits({3, 5}, std::vector<float>{
+    2.f, 3.f, 3.f, -10.f, 2.f,
+    INFINITY, INFINITY, INFINITY, 1.f, NAN,
+    -INFINITY, NAN, -INFINITY, NAN, -INFINITY,
+  });
+  StorageView expected_ids(DataType::INT32), expected_weights;
+  StorageView ids(DataType::INT32, device), weights(DataType::FLOAT32, device);
+  const ops::MoeTopK topk(2, false);
+  topk(logits, expected_ids, expected_weights);
+  topk(logits.to(device), ids, weights);
+  expect_storage_eq(ids, expected_ids);
+  expect_storage_eq(weights, expected_weights, 1e-7f);
+  EXPECT_NEAR(expected_weights.data<float>()[2], 1.f / 3.f, 1e-7f);
 }
 
 TEST(OpTest, MoeTopKAnalyticSelectedSoftmax) {
